@@ -51,6 +51,6 @@ The NET Bible is copyrighted. The [current NET Bible terms](https://netbible.com
 - **Any** ranks the union of selected edges; **All** requires every selected edge to connect the two verses. Each feature's score is divided by its strongest link from the current verse, then combined with the chosen weights. Missing links contribute zero in **Any**. Raw feature values remain visible on each result.
 - `simwindow` links point to the first verse of a five-verse window. Open one to see its five-verse passage.
 - The book panel uses `simbook` and opens the first verse of another book. `bestcross` links are directed in the source data; the app follows either direction to allow exploration.
-- The N1904 gloss line is a sequence of **word glosses**. The separate BSB or NET line is a translation.
+- N1904 word glosses remain beneath individual Greek words. The separate BSB or NET line is a translation.
 
 The feature files are sparse and thresholded. A verse with no results under **All** can still have links under **Any**. The app detects unavailable edge files and leaves them out of the controls.
