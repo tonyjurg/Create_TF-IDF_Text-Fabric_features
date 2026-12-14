@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from app import CORE_DEFAULT, EDGE_DEFAULT, HERE, Navigator, net_book_name
+from app import CORE_DEFAULT, EDGE_DEFAULT, HERE, Navigator, reference_book_name
 
 
 SOURCE_URL = "https://bereanbible.com/bsb.txt"
@@ -50,7 +50,7 @@ def build_feature(navigator: Navigator, verses: dict, output: Path) -> list[str]
     rows = []
     for node in navigator.verses:
         ref = navigator.ref(node)
-        key = (net_book_name(ref["book"]), ref["chapter"], ref["verse"])
+        key = (reference_book_name(ref["book"]), ref["chapter"], ref["verse"])
         value = verses.get(key)
         if value:
             rows.append((node, value))
