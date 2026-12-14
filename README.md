@@ -24,7 +24,7 @@ Information on how to load and use the dataset can be found [here](https://tonyj
 
 ## Explore related passages
 
-The [Passage Navigator](navigator/README.md) is a local interactive app built on the companion N1904 related-passage edge features. It lets you combine similarity types, follow links between verses or books, and read the Greek text alongside the dataset's English word glosses.
+The [Passage Navigator](navigator/README.md) is a local interactive app built on the companion N1904 related-passage edge features. It lets you combine similarity types, follow links between verses or books, and read the Greek text alongside the dataset's English word glosses and a public-domain Berean Standard Bible translation.
 
 ## About Text-Fabric
 

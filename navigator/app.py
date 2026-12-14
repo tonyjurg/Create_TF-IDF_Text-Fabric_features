@@ -6,11 +6,15 @@ import argparse
 import json
 import os
 import shutil
+import threading
+import time
 from collections import defaultdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
 
 from tf.fabric import Fabric
 
@@ -18,6 +22,8 @@ from tf.fabric import Fabric
 HERE = Path(__file__).resolve().parent
 CORE_DEFAULT = Path.home() / "text-fabric-data/github/CenterBLC/N1904/tf/1.0.0"
 EDGE_DEFAULT = HERE.parent.parent / "tf-idf-extention-edge-features/notebooks/tf/1.0.0"
+NET_API = "https://labs.bible.org/api/"
+BSB_FEATURE = HERE / "tf/1.0.0/bsbtext.tf"
 CORE_FILES = ("otype", "oslots", "otext", "book", "chapter", "verse", "text", "trailer", "gloss", "lemma",
               "before", "after", "lemmatranslit", "translit", "unaccent")
 VERSE_EDGES = ("simlex", "rarelemma", "sharedphrase", "simdomain", "simwindow", "bestcross", "clausepar")
@@ -50,14 +56,74 @@ def stage_files(core: Path, edges: Path, cache: Path) -> list[str]:
         target = cache / source.name
         if not target.exists() or source.stat().st_size != target.stat().st_size or source.stat().st_mtime_ns != target.stat().st_mtime_ns:
             shutil.copy2(source, target)
+    if BSB_FEATURE.is_file():
+        target = cache / BSB_FEATURE.name
+        if not target.exists() or BSB_FEATURE.stat().st_size != target.stat().st_size or BSB_FEATURE.stat().st_mtime_ns != target.stat().st_mtime_ns:
+            shutil.copy2(BSB_FEATURE, target)
     return available
+
+
+def net_book_name(book: str) -> str:
+    for prefix, number in (("III_", "3 "), ("II_", "2 "), ("I_", "1 ")):
+        if book.startswith(prefix):
+            return number + book[len(prefix):].replace("_", " ")
+    return book.replace("_", " ")
+
+
+class NetBible:
+    """Fetch NET verse text by chapter and cache it outside the repository index."""
+
+    def __init__(self, cache: Path):
+        self.cache = cache / "net-chapters"
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.memory = {}
+        self.lock = threading.RLock()
+
+    def chapter(self, book: str, chapter: int) -> dict[int, str]:
+        key = (book, chapter)
+        with self.lock:
+            if key in self.memory:
+                return self.memory[key]
+            path = self.cache / f"{book}-{chapter}.json"
+            if path.is_file():
+                rows = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                passage = f"{net_book_name(book)} {chapter}"
+                url = NET_API + "?" + urlencode({"passage": passage, "type": "json", "formatting": "plain"})
+                request = Request(url, headers={"Accept": "application/json", "User-Agent": "N1904-Passage-Navigator/1.0"})
+                with urlopen(request, timeout=8) as response:
+                    rows = json.load(response)
+                if not isinstance(rows, list):
+                    raise ValueError(f"Unexpected NET API response for {passage}")
+                temporary = path.with_suffix(".tmp")
+                temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+                temporary.replace(path)
+            verses = {}
+            for row in rows:
+                try:
+                    if int(row["chapter"]) == chapter:
+                        verse = int(row["verse"])
+                        text = " ".join(str(row["text"]).split())
+                        if text:
+                            verses[verse] = text
+                except (KeyError, TypeError, ValueError):
+                    continue
+            self.memory[key] = verses
+            return verses
+
+    def verse(self, book: str, chapter: int, verse: int) -> str | None:
+        return self.chapter(book, chapter).get(verse)
 
 
 class Navigator:
     def __init__(self, core: Path, edges: Path, cache: Path):
         self.available = stage_files(core, edges, cache)
+        self.net = NetBible(cache)
+        self.net_feature = (cache / "nettext.tf").is_file()
+        self.bsb_feature = (cache / "bsbtext.tf").is_file()
         tf = Fabric(locations=str(cache), silent="deep")
-        names = " ".join(CORE_FILES + tuple(self.available))
+        names = " ".join(CORE_FILES + tuple(self.available) + (("nettext",) if self.net_feature else ())
+                         + (("bsbtext",) if self.bsb_feature else ()))
         self.api = tf.load(names, silent="deep")
         if not self.api:
             raise RuntimeError("Text-Fabric could not load the N1904 corpus")
@@ -121,8 +187,24 @@ class Navigator:
                             "gloss": " ".join(t["gloss"] for t in tokens if t["gloss"])})
         return {"ref": reference, "entries": entries}
 
-    def verse(self, node: int, span: int = 1) -> dict:
+    def verse(self, node: int, span: int = 1, english: str = "bsb") -> dict:
+        if english not in ("bsb", "net"):
+            raise ValueError("English edition must be bsb or net")
         payload = self.passage(node, span)
+        for entry in payload["entries"]:
+            reference = entry["ref"]
+            if english == "bsb":
+                value = self.F.bsbtext.v(reference["node"]) if self.bsb_feature else None
+                entry["english"] = {"edition": "BSB", "text": value,
+                                    "error": None if value else "No BSB text for this verse"}
+            else:
+                try:
+                    value = (self.F.nettext.v(reference["node"]) if self.net_feature else None) or self.net.verse(
+                        reference["book"], reference["chapter"], reference["verse"])
+                    entry["english"] = {"edition": "NET", "text": value,
+                                        "error": None if value else "No NET text for this verse"}
+                except (OSError, URLError, ValueError, json.JSONDecodeError) as error:
+                    entry["english"] = {"edition": "NET", "text": None, "error": f"NET text unavailable: {error}"}
         pos = self.verse_position[node]
         payload["previous"] = self.ref(self.verses[pos - 1]) if pos else None
         payload["next"] = self.ref(self.verses[pos + 1]) if pos + 1 < len(self.verses) else None
@@ -175,7 +257,9 @@ class Navigator:
             target = self.passage(other)
             target_lemmas = {t["lemma"] for t in target["entries"][0]["tokens"] if t["lemma"]}
             results.append({"ref": target["ref"], "greek": target["entries"][0]["greek"],
-                            "gloss": target["entries"][0]["gloss"], "score": round(score, 4),
+                            "gloss": target["entries"][0]["gloss"],
+                            "bsb": self.F.bsbtext.v(other) if self.bsb_feature else None,
+                            "score": round(score, 4),
                             "values": raw_values, "sharedLemmas": sorted(source_lemmas & target_lemmas)})
         results.sort(key=lambda r: (-r["score"], -len(r["values"]), self.verse_position[r["ref"]["node"]]))
         return {"total": len(results), "results": results[:limit], "maxima": maxima, "selected": selected, "mode": mode}
@@ -194,9 +278,42 @@ class Navigator:
         return sorted(links, key=lambda x: -x["score"])
 
     def metadata(self) -> dict:
-        return {"books": self.books, "verseFeatures": [
+        return {"books": self.books, "englishEditions": ["bsb", "net"], "verseFeatures": [
             {"name": name, "label": EDGE_LABELS[name][0], "description": EDGE_LABELS[name][1]}
             for name in VERSE_EDGES if name in self.available], "bookLinks": "simbook" in self.available}
+
+    def build_net_feature(self, output: Path, delay: float = 0.1) -> tuple[int, list[str]]:
+        """Materialize a local-only verse node feature from the official NET API."""
+        chapters = defaultdict(list)
+        for node in self.verses:
+            ref = self.ref(node)
+            chapters[(ref["book"], ref["chapter"])].append((node, ref["verse"]))
+        mapped = {}
+        missing = []
+        for index, ((book, chapter), verses) in enumerate(chapters.items(), 1):
+            texts = self.net.chapter(book, chapter)
+            for node, verse in verses:
+                if verse in texts:
+                    mapped[node] = texts[verse]
+                else:
+                    missing.append(f"{net_book_name(book)} {chapter}:{verse}")
+            print(f"NET {index}/{len(chapters)}: {net_book_name(book)} {chapter} ({len(texts)} API verses)", flush=True)
+            if delay:
+                time.sleep(delay)
+        header = (
+            "@node\n@author=Biblical Studies Press, L.L.C.\n"
+            "@description=NET Bible verse text mapped to N1904 verse nodes; local personal-use feature\n"
+            "@license=NET Bible copyright; see https://netbible.com/copyright/\n"
+            "@source=https://labs.bible.org/api/\n@valueType=str\n@version=1.0.0\n\n"
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output.with_suffix(".tmp")
+        with temporary.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(header)
+            for node, value in sorted(mapped.items()):
+                stream.write(f"{node}\t{value.replace(chr(9), ' ').replace(chr(10), ' ')}\n")
+        temporary.replace(output)
+        return len(mapped), missing
 
 
 def handler_for(navigator: Navigator):
@@ -228,7 +345,8 @@ def handler_for(navigator: Navigator):
                 if parsed.path == "/api/meta":
                     payload = navigator.metadata()
                 elif parsed.path == "/api/verse":
-                    payload = navigator.verse(navigator.resolve(query), min(max(int(query.get("span", ["1"])[0]), 1), 5))
+                    payload = navigator.verse(navigator.resolve(query), min(max(int(query.get("span", ["1"])[0]), 1), 5),
+                                              query.get("english", ["bsb"])[0])
                 elif parsed.path == "/api/related":
                     node = navigator.resolve(query)
                     selected = query.get("features", ["simlex"])[0].split(",")
@@ -256,10 +374,17 @@ def main():
     parser = argparse.ArgumentParser(description="Explore N1904 related-passage edges")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--build-net-feature", action="store_true", help="Generate local .cache/nettext.tf from the NET API")
     args = parser.parse_args()
     core = Path(os.environ.get("N1904_TF_DIR", CORE_DEFAULT)).expanduser()
     edges = Path(os.environ.get("N1904_EDGE_DIR", EDGE_DEFAULT)).expanduser()
     navigator = Navigator(core, edges, HERE / ".cache")
+    if args.build_net_feature:
+        count, missing = navigator.build_net_feature(HERE / ".cache/nettext.tf")
+        print(f"Wrote NET text for {count}/{len(navigator.verses)} N1904 verses to navigator/.cache/nettext.tf")
+        if missing:
+            print("Unmapped references: " + ", ".join(missing))
+        return
     print(f"Loaded {len(navigator.verses)} verses; features: {', '.join(navigator.available)}")
     print(f"Open http://{args.host}:{args.port}")
     with ThreadingHTTPServer((args.host, args.port), handler_for(navigator)) as server:
